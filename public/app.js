@@ -1,5 +1,8 @@
+import { addOption, applySavedRow, buildCatalog, queryCatalog } from './catalog.js';
+
 const API = './api/records';
 const STORAGE_KEY = 'price_query_passcode';
+const PAGE_SIZE = 60;
 
 const el = (id) => document.getElementById(id);
 
@@ -34,8 +37,12 @@ let passcode = '';
 let rows = [];
 let brands = [];
 let categories = [];
-let index = [];
+let catalog = buildCatalog([]);
 let editingId = null;
+let saving = false;
+let renderedRows = [];
+let renderedCount = 0;
+let renderFrame = 0;
 
 /* ---------- 后端接口（口令放在请求头） ---------- */
 
@@ -66,16 +73,16 @@ async function api(path, { method = 'GET', body } = {}) {
   return data;
 }
 
+function replaceRows(nextRows) {
+  rows = nextRows;
+  catalog = buildCatalog(rows);
+}
+
 async function fetchData() {
   const data = await api(API);
-  rows = data.rows ?? [];
-  brands = data.brands ?? [];
-  categories = data.categories ?? [];
-
-  index = rows.map((row) => ({
-    row,
-    hay: `${row.n} ${row.py} ${row.bc}`.toLowerCase()
-  }));
+  replaceRows(Array.isArray(data.rows) ? data.rows : []);
+  brands = Array.isArray(data.brands) ? data.brands : [];
+  categories = Array.isArray(data.categories) ? data.categories : [];
 
   el('meta-count').textContent = `共 ${data.count ?? rows.length} 个商品`;
   el('meta-time').textContent = formatTime(data.generatedAt);
@@ -113,7 +120,16 @@ gateForm.addEventListener('submit', async (event) => {
 function relock(message = '') {
   localStorage.removeItem(STORAGE_KEY);
   passcode = '';
-  rows = [];
+  replaceRows([]);
+  brands = [];
+  categories = [];
+  renderedRows = [];
+  renderedCount = 0;
+  cancelAnimationFrame(renderFrame);
+  clearTimeout(renderTimerSet);
+  list.replaceChildren();
+  // 即使保存请求稍后返回 401，也必须关闭独立于 app 容器的编辑遮罩。
+  saving = false;
   closeEditor();
   app.hidden = true;
   gate.hidden = false;
@@ -128,6 +144,7 @@ el('lock-btn').addEventListener('click', () => relock());
 /* ---------- 筛选 ---------- */
 
 function fillSelect(select, placeholder, values) {
+  const previous = select.value;
   const counts = new Map();
   for (const value of values) {
     if (!value) continue;
@@ -137,58 +154,73 @@ function fillSelect(select, placeholder, values) {
     (a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'zh')
   );
 
-  select.innerHTML = `<option value="">${placeholder}</option>`;
+  const fragment = document.createDocumentFragment();
+  const placeholderOption = document.createElement('option');
+  placeholderOption.value = '';
+  placeholderOption.textContent = placeholder;
+  fragment.append(placeholderOption);
   for (const [name, count] of sorted) {
     const option = document.createElement('option');
     option.value = name;
     option.textContent = `${name} (${count})`;
-    select.append(option);
+    fragment.append(option);
   }
+  select.replaceChildren(fragment);
+  // 刷新/保存不应把用户正在使用的筛选条件重置掉。
+  if (previous && counts.has(previous)) select.value = previous;
 }
 
 function queryRows() {
-  const raw = qInput.value.trim();
-  const tokens = raw.toLowerCase().split(/\s+/).filter(Boolean);
-  const brand = brandSelect.value;
-  const cat = catSelect.value;
-
-  let result = index;
-  if (brand) result = result.filter((x) => x.row.br === brand);
-  if (cat) result = result.filter((x) => x.row.c === cat);
-  if (tokens.length) {
-    result = result.filter((x) => tokens.every((t) => x.hay.includes(t)));
-  }
-
-  // 条码精确查询：输入完整数字条码且命中时，只返回该商品
-  let exact = false;
-  if (/^\d{6,}$/.test(raw)) {
-    const hit = result.filter((x) => x.row.bc === raw);
-    if (hit.length) {
-      result = hit;
-      exact = true;
-    }
-  }
-
-  return { rows: result.map((x) => x.row), exact };
+  return queryCatalog(catalog, {
+    query: qInput.value,
+    brand: brandSelect.value,
+    category: catSelect.value
+  });
 }
 
-/* ---------- 渲染 ---------- */
+/* ---------- 渲染：只挂载视口附近的卡片，滚动时继续追加 ---------- */
 
 function render() {
   const { rows: matched, exact } = queryRows();
+  renderedRows = matched;
+  renderedCount = 0;
+  cancelAnimationFrame(renderFrame);
+  list.replaceChildren();
 
   exactTag.hidden = !exact;
   resultCount.textContent = `匹配 ${matched.length} 个商品`;
   clearBtn.hidden = !qInput.value;
+  empty.hidden = matched.length > 0;
 
-  if (!matched.length) {
-    list.innerHTML = '';
-    empty.hidden = false;
-    return;
-  }
-  empty.hidden = true;
-  list.innerHTML = matched.map(cardHTML).join('');
+  // 先填满首屏，之后只在接近列表末尾时追加，避免几千卡片阻塞输入。
+  const available = Math.max(1, window.innerHeight - list.getBoundingClientRect().top);
+  const initial = Math.min(PAGE_SIZE, Math.max(20, Math.ceil(available / 120) + 10));
+  appendCards(initial);
 }
+
+function appendCards(count = PAGE_SIZE) {
+  if (renderedCount >= renderedRows.length) return;
+  const end = Math.min(renderedRows.length, renderedCount + count);
+  const html = [];
+  for (let i = renderedCount; i < end; i += 1) html.push(cardHTML(renderedRows[i]));
+  list.insertAdjacentHTML('beforeend', html.join(''));
+  renderedCount = end;
+}
+
+function appendWhenNearEnd() {
+  if (app.hidden || renderedCount >= renderedRows.length) return;
+  if (list.getBoundingClientRect().bottom < window.innerHeight + 600) {
+    // rAF 合并高频 scroll 事件，避免同一帧反复测量/追加。
+    if (renderFrame) return;
+    renderFrame = requestAnimationFrame(() => {
+      renderFrame = 0;
+      appendCards();
+    });
+  }
+}
+
+window.addEventListener('scroll', appendWhenNearEnd, { passive: true });
+window.addEventListener('resize', appendWhenNearEnd);
 
 function cardHTML(row) {
   const badges = [
@@ -220,10 +252,12 @@ function cardHTML(row) {
 }
 
 const esc = (value) =>
-  String(value).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  String(value ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
 function money(value) {
-  if (value == null) return '<strong class="miss">—</strong>';
+  if (value == null || typeof value !== 'number' || !Number.isFinite(value)) {
+    return '<strong class="miss">—</strong>';
+  }
   return `<strong>¥${value}</strong>`;
 }
 
@@ -274,6 +308,7 @@ function showEditorMsg(text, isError = true) {
 }
 
 function openEditor(mode, row) {
+  if (saving) return;
   editingId = mode === 'edit' ? row.rec : null;
   fillEditorSelects();
   editorTitle.textContent = mode === 'edit' ? '编辑商品' : '添加商品';
@@ -289,6 +324,7 @@ function openEditor(mode, row) {
 }
 
 function closeEditor() {
+  if (saving) return;
   editor.hidden = true;
   editingId = null;
 }
@@ -301,6 +337,7 @@ editor.addEventListener('click', (event) => {
 
 editorForm.addEventListener('submit', async (event) => {
   event.preventDefault();
+  if (saving) return;
 
   const payload = {
     name: fName.value.trim(),
@@ -311,25 +348,37 @@ editorForm.addEventListener('submit', async (event) => {
 
   if (!payload.name) return showEditorMsg('请填写商品名称');
   if (!payload.category) return showEditorMsg('请选择所属分类');
-  if (payload.retail === '' || !Number.isFinite(Number(payload.retail)) || Number(payload.retail) < 0) {
+  if (payload.retail === '' || !payload.retail.trim() || !Number.isFinite(Number(payload.retail)) || Number(payload.retail) < 0) {
     return showEditorMsg('请填写有效的零售价');
   }
 
+  saving = true;
   editorSave.disabled = true;
+  el('editor-cancel').disabled = true;
   showEditorMsg(editingId ? '保存中…' : '添加中…', false);
 
   try {
-    if (editingId) {
-      await api(`${API}/${encodeURIComponent(editingId)}`, { method: 'PUT', body: payload });
-    } else {
-      await api(API, { method: 'POST', body: payload });
-    }
+    // 保存期间不允许切换目标记录；写接口的返回记录是这次操作的权威结果。
+    const result = editingId
+      ? await api(`${API}/${encodeURIComponent(editingId)}`, { method: 'PUT', body: payload })
+      : await api(API, { method: 'POST', body: payload });
+    const saved = result.row;
+    replaceRows(applySavedRow(rows, saved));
+    brands = addOption(brands, saved.br);
+    categories = addOption(categories, saved.c);
+    el('meta-count').textContent = `共 ${rows.length} 个商品`;
+    el('meta-time').textContent = formatTime(new Date().toISOString());
+    fillSelect(brandSelect, '全部品牌', rows.map((r) => r.br));
+    fillSelect(catSelect, '全部分类', rows.map((r) => r.c));
+    saving = false;
     closeEditor();
-    await fetchData();
     render();
   } catch (err) {
+    saving = false;
     showEditorMsg(err.message);
+  } finally {
     editorSave.disabled = false;
+    el('editor-cancel').disabled = false;
   }
 });
 
@@ -339,7 +388,7 @@ list.addEventListener('click', (event) => {
   const btn = event.target.closest('button[data-act]');
   if (!btn || btn.dataset.act !== 'edit') return;
 
-  const row = rows.find((r) => r.rec === btn.dataset.rec);
+  const row = catalog.byId.get(btn.dataset.rec);
   if (row) openEditor('edit', row);
 });
 

@@ -5,6 +5,7 @@
   "type": "module",
   "description": "价目表查询站点：飞书多维表格 + Cloudflare Pages Functions 实时读写",
   "scripts": {
+    "test": "node --test --test-concurrency=1 test/*.test.js",
     "sync": "node scripts/sync.mjs",
     "dev": "npx --yes wrangler pages dev public",
     "deploy": "npx --yes wrangler pages deploy public --project-name=price-query",

@@ -4,8 +4,8 @@ import { toRow, toFields, validateInput, selectOptions, FIELD } from '../lib/nor
 import { json, authorize, readJson, handleError } from '../lib/http.js';
 
 export async function onRequestGet({ request, env }) {
-  if (!(await authorize(request, env))) return json({ error: '口令不正确' }, 401);
   try {
+    if (!(await authorize(request, env))) return json({ error: '口令不正确' }, 401);
     const [records, fields] = await Promise.all([listRecords(env), listFields(env)]);
     const rows = records.map(toRow).filter((row) => row.n);
     return json({
@@ -21,8 +21,8 @@ export async function onRequestGet({ request, env }) {
 }
 
 export async function onRequestPost({ request, env }) {
-  if (!(await authorize(request, env))) return json({ error: '口令不正确' }, 401);
   try {
+    if (!(await authorize(request, env))) return json({ error: '口令不正确' }, 401);
     const payload = validateInput(await readJson(request));
     const record = await createRecord(env, toFields(payload));
     return json({ ok: true, row: toRow(record) });

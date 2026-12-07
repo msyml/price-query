@@ -13,14 +13,26 @@ export { FIELD, makePinyin, selectOptions, toRow };
 
 /** 校验并规整新增/编辑的入参；商品名称、所属分类、零售价必填，品牌可留空 */
 export function validateInput(body) {
-  const name = String(body.name ?? '').trim();
-  const brand = String(body.brand ?? '').trim();
-  const category = String(body.category ?? '').trim();
+  const text = (key, maxLength) => {
+    const value = body[key];
+    if (value != null && typeof value !== 'string') throw new HttpError(`${key} 必须是字符串`, 400);
+    const text = String(value ?? '').trim();
+    if (text.length > maxLength) throw new HttpError(`${key} 不能超过 ${maxLength} 个字符`, 400);
+    return text;
+  };
+  const name = text('name', 60);
+  const brand = text('brand', 40);
+  const category = text('category', 60);
   const retailRaw = body.retail;
 
   if (!name) throw new HttpError('商品名称不能为空', 400);
   if (!category) throw new HttpError('所属分类不能为空', 400);
-  if (retailRaw === '' || retailRaw == null) throw new HttpError('零售价不能为空', 400);
+  if (retailRaw == null || (typeof retailRaw === 'string' && !retailRaw.trim())) {
+    throw new HttpError('零售价不能为空', 400);
+  }
+  if (typeof retailRaw !== 'string' && typeof retailRaw !== 'number') {
+    throw new HttpError('零售价必须是数字', 400);
+  }
 
   const retail = Number(retailRaw);
   if (!Number.isFinite(retail) || retail < 0) {

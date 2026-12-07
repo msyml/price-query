@@ -34,7 +34,14 @@ export async function currentPasscode(env) {
 }
 
 export async function authorize(request, env) {
-  const expected = await currentPasscode(env);
+  let expected;
+  try {
+    expected = await currentPasscode(env);
+  } catch (err) {
+    // KV 适配器自身异常也必须走统一错误响应，不能变成未捕获的 Workers 异常。
+    console.error('读取访问口令失败:', err);
+    throw new HttpError('鉴权配置暂时不可用，请稍后重试', 503);
+  }
   if (!expected) return false;
   const got = request.headers.get('x-passcode') ?? '';
   if (got.length !== expected.length) return false;
@@ -45,14 +52,51 @@ export async function authorize(request, env) {
   return diff === 0;
 }
 
-/** 把请求体解析成普通对象，非法 JSON 视为空对象交给后续校验报错 */
-export const readJson = async (request) => {
+/**
+ * 只接受有界的 JSON 普通对象。无上限的 request.json() 会先把整个请求体读入内存。
+ * 非法格式在这里报 400，避免把它伪装成“名称为空”等无关的表单错误。
+ */
+export const readJson = async (request, { maxBytes = 16 * 1024 } = {}) => {
+  const contentType = request.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
+  if (contentType !== 'application/json') throw new HttpError('请求体必须是 application/json', 415);
+
+  const declared = Number(request.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) throw new HttpError('请求体过大', 413);
+
+  let data;
   try {
-    const data = await request.json();
-    return data && typeof data === 'object' ? data : {};
-  } catch {
-    return {};
+    if (request.body) {
+      const reader = request.body.getReader();
+      const chunks = [];
+      let total = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel();
+          throw new HttpError('请求体过大', 413);
+        }
+        chunks.push(value);
+      }
+      const bytes = new Uint8Array(total);
+      let offset = 0;
+      for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      data = JSON.parse(new TextDecoder().decode(bytes));
+    } else {
+      data = await request.json();
+    }
+  } catch (err) {
+    if (err instanceof HttpError) throw err;
+    throw new HttpError('请求体不是有效的 JSON', 400);
   }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new HttpError('请求体必须是 JSON 对象', 400);
+  }
+  return data;
 };
 
 /**
